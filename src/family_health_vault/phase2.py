@@ -1,5 +1,7 @@
 """Local-only phase 2 operations. No cloud API or model calls."""
 import argparse
+import re
+import hashlib
 from decimal import Decimal, InvalidOperation
 import json
 import os
@@ -38,13 +40,50 @@ def records(root, member, query='', date=None):
         raise ValueError('必须指定成员')
     return cli.lookup(root, SimpleNamespace(member=member, query=query, date=date, limit=500))
 
+# Strict single-line candidates. Never infer units, decimals or missing values.
+LINE = re.compile(
+    r'(?P<item>[一-鿿A-Za-z]{2,40})\s*[:：]?\s*'
+    r'(?P<value>[+-]?\d{1,12}(?:\.\d{1,10})?)\s*'
+    r'(?P<unit>mmol/L|mg/dL|g/L|mg/L|U/L|μmol/L|%)'
+    r'(?:\s+(?P<reference_range>\d+(?:\.\d+)?\s*[-~～–]\s*\d+(?:\.\d+)?))?'
+)
+
+
+def candidates(text):
+    rows = []
+    for page, block in enumerate(text.split('\f'), 1):
+        for line in block.splitlines():
+            if len(line) > 250:
+                continue
+            match = LINE.fullmatch(line.strip())
+            if match:
+                rows.append(dict(match.groupdict(''), page=page, source_excerpt=line.strip()))
+                if len(rows) == 500:
+                    return rows
+    return rows
+
+
+def object_path(root, row):
+    rid = row['id']
+    suffix = Path(row['relative_path']).suffix
+    if (not re.fullmatch('[a-f0-9]{32}', rid) or suffix not in cli.EXTENSIONS
+            or row['relative_path'] != f'objects/{rid}{suffix}'):
+        raise ValueError('非法档案路径')
+    path = root / row['relative_path']
+    cli.check_file(path)
+    return path
+
+
 def original(root, member, rid):
     with cli.connect(root) as con:
         row = cli.get_record(con, member, rid)
-        path = root / row['relative_path']
-        if path.parent != root / 'objects' or path.suffix.lower() not in cli.EXTENSIONS:
-            raise ValueError('非法档案路径')
-        cli.check_file(path)
+        path = object_path(root, row)
+        digest = hashlib.sha256()
+        with cli.input_file(path) as stream:
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+        if digest.hexdigest() != row['sha256'] or path.stat().st_size != row['byte_size']:
+            raise ValueError('原件校验失败')
         cli.audit(con, 'preview', rid)
     return path
 
@@ -52,30 +91,35 @@ def run_ocr(root, member, rid, script):
     if sys.platform != 'darwin' or script is None:
         raise ValueError('请在 macOS 启动时显式配置本地 Vision 脚本')
     path = original(root, member, rid)
-    if path.suffix.lower() not in IMAGES:
-        raise ValueError('此适配器仅支持图片；PDF/DICOM 不自动识别')
+    if path.suffix.lower() not in IMAGES | {'.pdf'} or path.stat().st_size > MAX_FILE:
+        raise ValueError('仅支持不超过 64 MiB 的图片和 PDF')
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         output = Path(tmp) / 'ocr.txt'
         with output.open('wb') as out:
             result = subprocess.run(['/usr/bin/swift', str(script), str(path)],
                                     stdout=out, stderr=subprocess.DEVNULL,
-                                    timeout=120, check=False)
+                                    timeout=240, check=False)
         if result.returncode:
             raise ValueError('本地 OCR 失败；原件保留')
         text = cli.text_from(output)
         if not text.strip():
             raise ValueError('未识别到文字；请人工录入')
     with cli.connect(root) as con:
-        cli.get_record(con, member, rid)
+        con.execute('BEGIN IMMEDIATE')
+        if cli.get_record(con, member, rid)['review_status'] == 'reviewed':
+            raise ValueError('已审核原文受保护')
         con.execute("UPDATE records SET ocr_text=?,review_status='pending' WHERE id=?", (text,rid))
         cli.audit(con,'local_ocr',rid)
-    return {'status':'pending','text':text}
+    return {'status':'pending','text':text,'candidates':candidates(text)}
 
 def save_review(root, member, rid, text):
     if not isinstance(text,str) or len(text.encode('utf-8')) > cli.MAX_TEXT:
         raise ValueError('文字超限')
     with cli.connect(root) as con:
-        cli.get_record(con,member,rid)
+        con.execute('BEGIN IMMEDIATE')
+        row = cli.get_record(con,member,rid)
+        if row['review_status']=='reviewed' and row['ocr_text']!=text:
+            raise ValueError('不能覆盖已审核记录')
         con.execute("UPDATE records SET ocr_text=?,review_status='reviewed' WHERE id=?", (text,rid))
         cli.audit(con,'manual_review',rid)
     return {'status':'reviewed'}
@@ -91,6 +135,10 @@ def measurement(root, member, rid, data):
     if not all(fields[k] for k in ('item','value','unit','source_excerpt')):
         raise ValueError('指标、数值、单位及原文必填')
     try:
+        if not re.fullmatch(r'[+-]?[0-9]{1,16}(?:\.[0-9]{1,15})?', fields['value']):
+            raise ValueError('非法数值')
+        if not re.fullmatch('[1-9][0-9]{0,4}', str(data.get('page',''))):
+            raise ValueError('非法页码')
         value = Decimal(fields['value'])
         if not value.is_finite() or abs(value)>Decimal('1e15'):
             raise ValueError('无效数值')
@@ -103,6 +151,7 @@ def measurement(root, member, rid, data):
         raise ValueError('请人工核对原件')
     mid = uuid.uuid4().hex
     with cli.connect(root) as con:
+        con.execute('BEGIN IMMEDIATE')
         row = cli.get_record(con,member,rid)
         if row['review_status']!='reviewed':
             raise ValueError('请先审核原报告')
@@ -147,7 +196,7 @@ def snapshot(root, destination):
         cli.private_directory(dest/'objects')
         with cli.connect(root) as lock:
             lock.execute('BEGIN IMMEDIATE')
-            rows=lock.execute('SELECT relative_path FROM records').fetchall()
+            rows=lock.execute('SELECT id,relative_path FROM records').fetchall()
             fd=os.open(dest/'index.sqlite3',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
             os.close(fd)
             source=sqlite3.connect(str(root/'index.sqlite3'))
@@ -158,13 +207,10 @@ def snapshot(root, destination):
                 source.close()
                 target.close()
             for row in rows:
-                p=root/row[0]
-                if p.parent!=root/'objects':
-                    raise ValueError('非法路径')
-                cli.check_file(p)
-                fd=os.open(dest/row[0],os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+                p=object_path(root,row)
+                fd=os.open(dest/row['relative_path'],os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
                 os.close(fd)
-                cli.copy_and_hash(p,dest/row[0])
+                cli.copy_and_hash(p,dest/row['relative_path'])
             cli.audit(lock,'snapshot')
         report=cli.verify(dest)
         if report['problems']:

@@ -67,3 +67,65 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(json.loads(request('POST',q,upload,b'new fictional')[1])['status'],'duplicate')
         self.assertEqual(request('POST',q.replace('test.jpg','..%2Ftest.jpg'),upload,b'bad')[0],400)
         self.assertEqual(request('POST','/api/review',post,json.dumps(dict(member='P01',id=self.rid,text='fictional')))[0],200)
+
+    def test_candidate_provenance(self):
+        rows = phase2.candidates('葡萄糖 5.26 mmol/L 3.90-6.10\n未知 12\f血红蛋白135g/L 115-150')
+        self.assertEqual([(r['item'], r['page'], r['value'], r['unit']) for r in rows],
+                         [('葡萄糖',1,'5.26','mmol/L'), ('血红蛋白',2,'135','g/L')])
+        self.assertEqual(rows[1]['reference_range'],'115-150')
+        self.assertEqual(phase2.candidates('葡萄糖 5..2 mmol/L\n葡萄糖 <5 mmol/L'),[])
+        self.assertEqual(phase2.trend(self.root,'P01','葡萄糖','mmol/L'),[])
+
+    def test_review_immutable(self):
+        phase2.save_review(self.root,'P01',self.rid,'已核对')
+        with self.assertRaises(ValueError):
+            phase2.save_review(self.root,'P01',self.rid,'覆盖')
+        with self.assertRaises(ValueError):
+            cli.review(self.root,SimpleNamespace(member='P01',id=self.rid,ocr_text=self.src))
+
+    def test_invalid_measurement(self):
+        phase2.save_review(self.root,'P01',self.rid,'人工审核')
+        data=dict(item='测试',value='1',unit='U',source_excerpt='测试 1 U',page=1,confirmed=True)
+        for changes in (dict(page=True),dict(page=1.5),dict(value='NaN'),dict(value='1e99999999'),
+                        dict(confirmed=1),dict(value='1_2')):
+            with self.assertRaises(ValueError):
+                phase2.measurement(self.root,'P01',self.rid,{**data,**changes})
+
+    def test_preview_integrity_and_index_paths(self):
+        path=phase2.original(self.root,'P01',self.rid)
+        path.write_bytes(b'changed')
+        with self.assertRaises(ValueError):
+            phase2.original(self.root,'P01',self.rid)
+        with cli.connect(self.root) as db:
+            db.execute('UPDATE records SET relative_path=?',(str(path),))
+        with self.assertRaises(ValueError):
+            phase2.snapshot(self.root,self.base/'bad-path')
+        self.assertFalse((self.base/'bad-path').exists())
+
+    def test_page_script_and_headers(self):
+        import shutil, subprocess
+        if shutil.which('node'):
+            subprocess.run(['node','--check'],input=web.APP,text=True,check=True)
+        with web.make_server(self.root,0) as server:
+            self.assertEqual(server.server_address[0],'127.0.0.1')
+            t=threading.Thread(target=server.serve_forever,daemon=True)
+            t.start()
+            try:
+                for headers,expected in [
+                    ({'X-FHV-Token':'wrong'},403),
+                    ({'X-FHV-Token':server.token,'Origin':'https://example.invalid'},403),
+                    ({'X-FHV-Token':server.token},200)]:
+                    c=http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=4)
+                    try:
+                        c.request('GET','/api/members',headers=headers)
+                        r=c.getresponse()
+                        self.assertEqual(r.status,expected)
+                        self.assertEqual(r.getheader('Cache-Control'),'no-store')
+                        self.assertIn("frame-ancestors 'none'",r.getheader('Content-Security-Policy'))
+                        self.assertIsNone(r.getheader('Access-Control-Allow-Origin'))
+                        self.assertNotIn(server.token.encode(),r.read())
+                    finally:
+                        c.close()
+            finally:
+                server.shutdown()
+                t.join()

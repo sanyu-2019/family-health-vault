@@ -205,7 +205,10 @@ def get_record(con, member, rid):
 
 def review(root, args):
     with connect(root) as con:
-        get_record(con,args.member,args.id)
+        con.execute('BEGIN IMMEDIATE')
+        row = get_record(con,args.member,args.id)
+        if args.ocr_text and row['review_status'] == 'reviewed':
+            raise ValueError('不能覆盖已审核记录')
         if args.ocr_text:
             con.execute('UPDATE records SET ocr_text=?, review_status=? WHERE id=?',(text_from(args.ocr_text),'reviewed',args.id))
         else:
