@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "family-health-vault"
-version = "0.1.0a0"
+version = "0.2.0a0"
 description = "Local-first family medical document archive"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
 dependencies = []
 [project.scripts]
 fhv = "family_health_vault.cli:main"
